@@ -22,7 +22,11 @@ export interface SubagentInfo {
   parent_mode: string;
   task_description?: string;
   file_ownership?: string[];
-  status: 'running' | 'completed' | 'failed';
+  /**
+   * 'unknown': Droid reported the stop but not its outcome. The current
+   * SubagentStop payload carries no task_result / task_error.
+   */
+  status: 'running' | 'completed' | 'failed' | 'unknown';
   completed_at?: string;
   duration_ms?: number;
   output_summary?: string;
@@ -33,6 +37,8 @@ export interface SubagentTrackingState {
   total_spawned: number;
   total_completed: number;
   total_failed: number;
+  /** Stops whose outcome Droid did not report. Absent in older state files. */
+  total_unknown?: number;
   last_updated: string;
 }
 
@@ -42,10 +48,17 @@ export interface SubagentStopInput {
   cwd: string;
   permission_mode?: string;
   hook_event_name?: 'SubagentStop';
-  task_name: string;
-  task_result?: string;
-  task_error?: string;
   stop_hook_active?: boolean;
+  /** Current payload: the parent session that started this subagent. */
+  calling_session_id?: string;
+  tool_execution_count?: number;
+  elapsed_time?: number;
+  /** Legacy (CLI 1.28.0 parent-session payload only). */
+  task_name?: string;
+  /** Legacy (CLI 1.28.0 parent-session payload only). */
+  task_result?: string;
+  /** Legacy (CLI 1.28.0 parent-session payload only). */
+  task_error?: string;
 }
 
 export interface HookOutput {
@@ -248,10 +261,23 @@ export function processSubagentStop(input: SubagentStopInput): HookOutput {
 
   try {
     const state = readTrackingState(input.cwd);
-    const agentKey = `${input.session_id}:${input.task_name}`;
+    const taskName =
+      typeof input.task_name === 'string' && input.task_name ? input.task_name : undefined;
+    // Legacy payloads key by parent session + task name. The current payload
+    // has no task name, but session_id is the subagent's own and
+    // calling_session_id names the parent.
+    const agentKey = taskName
+      ? `${input.session_id}:${taskName}`
+      : `${input.calling_session_id ?? 'unknown-parent'}:${input.session_id}`;
+    const label = taskName ?? `session ${input.session_id ?? 'unknown'}`;
     const now = new Date().toISOString();
-    const isFailed = Boolean(input.task_error);
-    const status = isFailed ? 'failed' : 'completed';
+    // Only claim an outcome Droid actually reported.
+    const status: SubagentInfo['status'] =
+      typeof input.task_error === 'string' && input.task_error
+        ? 'failed'
+        : typeof input.task_result === 'string'
+        ? 'completed'
+        : 'unknown';
 
     const outputSummary = input.task_result
       ? input.task_result.substring(0, 500)
@@ -278,7 +304,7 @@ export function processSubagentStop(input: SubagentStopInput): HookOutput {
         agent_type: 'Task',
         started_at: now,
         parent_mode: parentMode,
-        task_description: input.task_name ? input.task_name.substring(0, 200) : undefined,
+        task_description: taskName ? taskName.substring(0, 200) : undefined,
         status,
         completed_at: now,
         output_summary: outputSummary,
@@ -287,15 +313,19 @@ export function processSubagentStop(input: SubagentStopInput): HookOutput {
       state.agents.push(agentInfo);
       state.total_spawned++;
 
-      if (isFailed) {
+      if (status === 'failed') {
         state.total_failed++;
-      } else {
+      } else if (status === 'completed') {
         state.total_completed++;
+      } else {
+        state.total_unknown = (state.total_unknown ?? 0) + 1;
       }
     }
 
     // Evict oldest completed agents if over limit
-    const completedAgents = state.agents.filter(a => a.status === 'completed' || a.status === 'failed');
+    const completedAgents = state.agents.filter(
+      (a) => a.status === 'completed' || a.status === 'failed' || a.status === 'unknown'
+    );
     if (completedAgents.length > MAX_COMPLETED_AGENTS) {
       completedAgents.sort((a, b) => {
         const timeA = a.completed_at ? new Date(a.completed_at).getTime() : 0;
@@ -314,7 +344,10 @@ export function processSubagentStop(input: SubagentStopInput): HookOutput {
       continue: true,
       hookSpecificOutput: {
         hookEventName: 'SubagentStop',
-        additionalContext: `Subagent ${input.task_name} ${status}`,
+        additionalContext:
+          status === 'unknown'
+            ? `Subagent ${label} stopped (outcome not reported)`
+            : `Subagent ${label} ${status}`,
         agent_count: state.agents.filter((a) => a.status === 'running').length,
       },
     };
@@ -358,6 +391,7 @@ export function getTrackingStats(directory: string): {
   running: number;
   completed: number;
   failed: number;
+  unknown: number;
   total: number;
 } {
   const state = readTrackingState(directory);
@@ -365,6 +399,7 @@ export function getTrackingStats(directory: string): {
     running: state.agents.filter((a) => a.status === 'running').length,
     completed: state.total_completed,
     failed: state.total_failed,
+    unknown: state.total_unknown ?? 0,
     total: state.total_spawned,
   };
 }

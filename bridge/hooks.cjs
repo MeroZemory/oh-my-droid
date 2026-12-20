@@ -421,10 +421,11 @@ function processSubagentStop(input) {
   }
   try {
     const state = readTrackingState(input.cwd);
-    const agentKey = `${input.session_id}:${input.task_name}`;
+    const taskName = typeof input.task_name === "string" && input.task_name ? input.task_name : void 0;
+    const agentKey = taskName ? `${input.session_id}:${taskName}` : `${input.calling_session_id ?? "unknown-parent"}:${input.session_id}`;
+    const label = taskName ?? `session ${input.session_id ?? "unknown"}`;
     const now = (/* @__PURE__ */ new Date()).toISOString();
-    const isFailed = Boolean(input.task_error);
-    const status = isFailed ? "failed" : "completed";
+    const status = typeof input.task_error === "string" && input.task_error ? "failed" : typeof input.task_result === "string" ? "completed" : "unknown";
     const outputSummary = input.task_result ? input.task_result.substring(0, 500) : input.task_error ? input.task_error.substring(0, 500) : void 0;
     const agentIndex = state.agents.findIndex((a) => a.agent_id === agentKey);
     if (agentIndex !== -1) {
@@ -441,20 +442,24 @@ function processSubagentStop(input) {
         agent_type: "Task",
         started_at: now,
         parent_mode: parentMode,
-        task_description: input.task_name ? input.task_name.substring(0, 200) : void 0,
+        task_description: taskName ? taskName.substring(0, 200) : void 0,
         status,
         completed_at: now,
         output_summary: outputSummary
       };
       state.agents.push(agentInfo);
       state.total_spawned++;
-      if (isFailed) {
+      if (status === "failed") {
         state.total_failed++;
-      } else {
+      } else if (status === "completed") {
         state.total_completed++;
+      } else {
+        state.total_unknown = (state.total_unknown ?? 0) + 1;
       }
     }
-    const completedAgents = state.agents.filter((a) => a.status === "completed" || a.status === "failed");
+    const completedAgents = state.agents.filter(
+      (a) => a.status === "completed" || a.status === "failed" || a.status === "unknown"
+    );
     if (completedAgents.length > MAX_COMPLETED_AGENTS) {
       completedAgents.sort((a, b) => {
         const timeA = a.completed_at ? new Date(a.completed_at).getTime() : 0;
@@ -469,7 +474,7 @@ function processSubagentStop(input) {
       continue: true,
       hookSpecificOutput: {
         hookEventName: "SubagentStop",
-        additionalContext: `Subagent ${input.task_name} ${status}`,
+        additionalContext: status === "unknown" ? `Subagent ${label} stopped (outcome not reported)` : `Subagent ${label} ${status}`,
         agent_count: state.agents.filter((a) => a.status === "running").length
       }
     };
